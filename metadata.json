@@ -1,0 +1,6 @@
+{
+  "name": "FrameCraft Studio",
+  "description": "End-to-end local AI video studio for ideation, scripting, reusable visual styles, Scene-1 preview gating, and FFmpeg video assembly.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
