@@ -1,12 +1,25 @@
 import fs from 'fs';
 import path from 'path';
-import type { PricingConfig, VideoProject, VisualStylePreset } from '../src/types.ts';
+import type {
+  FailoverChainRow,
+  PricingConfig,
+  VideoProject,
+  VisualStylePreset,
+} from '../src/types.ts';
+import {
+  finalVideoSignature,
+  sceneAudioSignature,
+  sceneRenderSignature,
+  sceneStoryboardSignature,
+  scriptSpecSignature,
+} from '../src/lib/pipelineSync.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const PROJECTS_DIR = path.join(DATA_DIR, 'projects');
 const VOICE_SAMPLES_DIR = path.join(DATA_DIR, 'voice-samples');
 const STYLES_FILE = path.join(DATA_DIR, 'styles.json');
 const PRICING_FILE = path.join(DATA_DIR, 'pricing.json');
+const FAILOVER_FILE = path.join(DATA_DIR, 'failover-chain.json');
 
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
 const SAFE_FILE_RE = /^[a-zA-Z0-9._-]{1,120}$/;
@@ -81,11 +94,12 @@ const BUILT_IN_STYLES: VisualStylePreset[] = [
 ];
 
 export const DEFAULT_PRICING: PricingConfig = {
-  geminiFlashInputPer1M: 0.15,
-  geminiFlashOutputPer1M: 0.6,
-  imageStandardPerImage: 0.02,
-  imageProPerImage: 0.06,
-  ttsPer1KChars: 0.015,
+  geminiFlashInputPer1M: 1.5,
+  geminiFlashOutputPer1M: 7.5,
+  imageStandardPerImage: 0.0336,
+  imageProPerImage: 0.0336,
+  ttsPer1KChars: 0.01,
+  sourceUrl: 'https://ai.google.dev/gemini-api/docs/pricing',
 };
 
 export function ensureDataDirs(): void {
@@ -138,7 +152,7 @@ export function listProjects(): VideoProject[] {
     if (!fs.existsSync(jsonPath)) continue;
     try {
       const raw = fs.readFileSync(jsonPath, 'utf-8');
-      projects.push(JSON.parse(raw) as VideoProject);
+      projects.push(normalizeProjectSignatures(JSON.parse(raw) as VideoProject));
     } catch {
       // Skip corrupted entries safely
     }
@@ -149,7 +163,7 @@ export function listProjects(): VideoProject[] {
 export function getProject(projectId: string): VideoProject | null {
   const jsonPath = path.join(getProjectDir(projectId), 'project.json');
   if (!fs.existsSync(jsonPath)) return null;
-  return JSON.parse(fs.readFileSync(jsonPath, 'utf-8')) as VideoProject;
+  return normalizeProjectSignatures(JSON.parse(fs.readFileSync(jsonPath, 'utf-8')) as VideoProject);
 }
 
 export function saveProject(project: VideoProject): VideoProject {
@@ -215,4 +229,73 @@ export function savePricingConfig(next: PricingConfig): PricingConfig {
   ensureDataDirs();
   fs.writeFileSync(PRICING_FILE, JSON.stringify(next, null, 2), 'utf-8');
   return next;
+}
+
+export function getStoredFailoverRows(): FailoverChainRow[] | null {
+  ensureDataDirs();
+  if (!fs.existsSync(FAILOVER_FILE)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(FAILOVER_FILE, 'utf-8')) as {
+      rows?: FailoverChainRow[];
+    };
+    return Array.isArray(raw.rows) ? raw.rows : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveStoredFailoverRows(rows: FailoverChainRow[]): FailoverChainRow[] {
+  ensureDataDirs();
+  fs.writeFileSync(
+    FAILOVER_FILE,
+    JSON.stringify({ rows, updatedAt: new Date().toISOString() }, null, 2),
+    'utf-8',
+  );
+  return rows;
+}
+
+export function normalizeProjectSignatures(project: VideoProject): VideoProject {
+  if (project.scenes.length === 0) return project;
+  const styles = listStyles();
+  const activeStyle = styles.find((s) => s.id === project.styleId) ?? styles[0];
+  let changed = false;
+
+  const scriptSourceSignature =
+    project.scriptSourceSignature ?? ((changed = true), scriptSpecSignature(project));
+
+  const scenes = project.scenes.map((scene) => {
+    let next = scene;
+    const hasSbAsset =
+      project.engine === 'lemo_opuscar'
+        ? Boolean(scene.lemoHtmlCode)
+        : Boolean(scene.storyboardImageFile);
+
+    if (hasSbAsset && !scene.storyboardSignature) {
+      changed = true;
+      next = { ...next, storyboardSignature: sceneStoryboardSignature(project, next, activeStyle) };
+    }
+    if (scene.audioFile && !scene.audioSignature) {
+      changed = true;
+      next = { ...next, audioSignature: sceneAudioSignature(project, next) };
+    }
+    if (scene.status === 'ready' && scene.videoClipFile && scene.audioFile && !scene.renderSignature) {
+      changed = true;
+      next = { ...next, renderSignature: sceneRenderSignature(project, next, activeStyle) };
+    }
+    return next;
+  });
+
+  let finalVideoSig = project.finalVideoSignature;
+  if (project.finalVideoFile && !finalVideoSig) {
+    changed = true;
+    finalVideoSig = finalVideoSignature({ ...project, scenes }, activeStyle);
+  }
+
+  if (!changed) return project;
+  return {
+    ...project,
+    scriptSourceSignature,
+    scenes,
+    finalVideoSignature: finalVideoSig,
+  };
 }

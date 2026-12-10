@@ -1,5 +1,6 @@
 import { ArrowLeft, BookmarkPlus, Loader2, Sparkles, Trash2 } from 'lucide-react';
 import { useState } from 'react';
+import { isSceneStoryboardStale } from '../lib/pipelineSync.ts';
 import type { StepCostEstimate, VideoProject, VisualStylePreset } from '../types.ts';
 import { CostLabel } from './CostLabel.tsx';
 
@@ -7,6 +8,7 @@ interface StyleStageProps {
   project: VideoProject;
   styles: VisualStylePreset[];
   estimate?: StepCostEstimate;
+  remainingEstimate?: StepCostEstimate;
   busy: boolean;
   onSelectStyle: (styleId: string) => void;
   onChangeCustomPrompt: (val: string) => void;
@@ -14,6 +16,8 @@ interface StyleStageProps {
   onDeleteStyle: (id: string) => Promise<void>;
   onBackToScript: () => void;
   onGoToSetup: () => void;
+  onViewStoryboard: () => void;
+  onResumeStoryboard: () => void;
   onGenerateStoryboard: () => void;
 }
 
@@ -21,6 +25,7 @@ export function StyleStage({
   project,
   styles,
   estimate,
+  remainingEstimate,
   busy,
   onSelectStyle,
   onChangeCustomPrompt,
@@ -28,6 +33,8 @@ export function StyleStage({
   onDeleteStyle,
   onBackToScript,
   onGoToSetup,
+  onViewStoryboard,
+  onResumeStoryboard,
   onGenerateStoryboard,
 }: StyleStageProps) {
   const [newStyleName, setNewStyleName] = useState('');
@@ -36,6 +43,13 @@ export function StyleStage({
 
   const selectedStyle = styles.find((s) => s.id === project.styleId) ?? styles[0];
   const hasScenes = project.scenes.length > 0;
+  const remainingStoryboardCount = project.scenes.filter((s) =>
+    isSceneStoryboardStale(project, s, selectedStyle),
+  ).length;
+  const completedStoryboardCount = project.scenes.length - remainingStoryboardCount;
+  const hadPreviousStoryboard = project.scenes.some((s) =>
+    Boolean(s.lemoHtmlCode || s.storyboardImageFile),
+  );
 
   const handleSaveCurrent = async () => {
     if (!newStyleName.trim() || !selectedStyle) return;
@@ -211,6 +225,60 @@ export function StyleStage({
               className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700"
             >
               Go to Step 01
+            </button>
+          </div>
+        ) : remainingStoryboardCount > 0 && (completedStoryboardCount > 0 || hadPreviousStoryboard) ? (
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onViewStoryboard}
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+            >
+              <span>Inspect Storyboard</span>
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onResumeStoryboard}
+              className="inline-flex items-center gap-3 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50 transition-colors whitespace-nowrap"
+            >
+              {busy && <Loader2 className="w-4 h-4 animate-spin" />}
+              <span>
+                {busy
+                  ? 'Updating...'
+                  : project.engine === 'lemo_opuscar'
+                    ? `Update ${remainingStoryboardCount} Scene Code (${selectedStyle?.name ?? 'New Style'})`
+                    : `Update ${remainingStoryboardCount} Frames (${selectedStyle?.name ?? 'New Style'})`}
+              </span>
+              {remainingEstimate && (
+                <CostLabel
+                  tier={remainingEstimate.tier}
+                  estimatedUsd={remainingEstimate.estimatedUsd}
+                  inverted
+                />
+              )}
+            </button>
+          </div>
+        ) : completedStoryboardCount === project.scenes.length ? (
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onGenerateStoryboard}
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+            >
+              {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>Regenerate All ({project.scenes.length})</span>
+              {estimate && <CostLabel tier={estimate.tier} estimatedUsd={estimate.estimatedUsd} />}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onViewStoryboard}
+              className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50 transition-colors whitespace-nowrap"
+            >
+              <span>View Storyboard</span>
             </button>
           </div>
         ) : (

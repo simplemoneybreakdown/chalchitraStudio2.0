@@ -1,9 +1,11 @@
 import { execFile, spawn } from 'child_process';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
 import { chromium } from 'playwright-core';
 import type { AspectRatio, SceneItem, SystemCapabilities } from '../src/types.ts';
+import { getConfiguredKeyCount } from './gemini.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -17,6 +19,18 @@ const MAC_BROWSER_CANDIDATES = [
   '/usr/bin/chromium-browser',
 ];
 
+const PLAYWRIGHT_BIN_REL_PATHS = [
+  'chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+  'chrome-mac/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+  'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
+  'chrome-headless-shell-mac-arm64/chrome-headless-shell',
+  'chrome-headless-shell-mac-x64/chrome-headless-shell',
+  'chrome-linux64/chrome',
+  'chrome-linux/chrome',
+  'chrome-headless-shell-linux64/chrome-headless-shell',
+  'chrome-headless-shell',
+];
+
 async function commandExists(cmd: string): Promise<boolean> {
   try {
     await execFileAsync('which', [cmd]);
@@ -26,11 +40,62 @@ async function commandExists(cmd: string): Promise<boolean> {
   }
 }
 
+function findInPlaywrightCaches(): string | null {
+  const cacheRoots = [
+    process.env.PLAYWRIGHT_BROWSERS_PATH,
+    '/ms-playwright',
+    path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright'),
+    path.join(os.homedir(), '.cache', 'ms-playwright'),
+  ].filter((p): p is string => Boolean(p));
+
+  for (const root of cacheRoots) {
+    if (!fs.existsSync(root)) continue;
+    try {
+      const entries = fs
+        .readdirSync(root)
+        .filter(
+          (name) =>
+            name.startsWith('chromium') || name.startsWith('chrome-headless-shell'),
+        )
+        .sort()
+        .reverse();
+
+      for (const entry of entries) {
+        const entryPath = path.join(root, entry);
+        // Handle direct symlink like /ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell
+        const directBin = path.join(entryPath, 'chrome-headless-shell');
+        if (fs.existsSync(directBin)) return directBin;
+
+        for (const rel of PLAYWRIGHT_BIN_REL_PATHS) {
+          const full = path.join(entryPath, rel);
+          if (fs.existsSync(full)) return full;
+        }
+      }
+    } catch {
+      // Ignore unreadable cache dirs
+    }
+  }
+  return null;
+}
+
 export function findBrowserExecutable(): string | null {
+  const envPath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || process.env.CHROME_PATH;
+  if (envPath && fs.existsSync(envPath)) return envPath;
+
   for (const candidate of MAC_BROWSER_CANDIDATES) {
     if (fs.existsSync(candidate)) return candidate;
   }
-  return null;
+
+  try {
+    const pwPath = chromium.executablePath();
+    if (pwPath && fs.existsSync(pwPath)) {
+      return pwPath;
+    }
+  } catch {
+    // Playwright binary for this exact revision not present
+  }
+
+  return findInPlaywrightCaches();
 }
 
 export async function detectCapabilities(): Promise<SystemCapabilities> {
@@ -38,8 +103,10 @@ export async function detectCapabilities(): Promise<SystemCapabilities> {
     commandExists('ffmpeg'),
     commandExists('ffprobe'),
   ]);
+  const keyCount = getConfiguredKeyCount();
   return {
-    hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
+    hasGeminiKey: keyCount > 0,
+    configuredKeyCount: keyCount,
     ffmpeg,
     ffprobe,
     browserPath: findBrowserExecutable(),
@@ -143,6 +210,32 @@ export async function renderLemoSceneClip(params: {
     });
 
     await page.setContent(params.htmlCode, { waitUntil: 'load' });
+    await page.addStyleTag({
+      content: `
+        html, body {
+          margin: 0 !important;
+          padding: 0 !important;
+          width: 100% !important;
+          height: 100% !important;
+          overflow: hidden !important;
+          background: #090d16;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+        }
+        canvas {
+          max-width: 100vw !important;
+          max-height: 100vh !important;
+          width: 100% !important;
+          height: 100% !important;
+          object-fit: contain !important;
+          display: block;
+        }
+      `,
+    });
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
     if (pageErrors.length > 0) {
       throw new Error(`Scene HTML runtime error: ${pageErrors[0]}`);
     }

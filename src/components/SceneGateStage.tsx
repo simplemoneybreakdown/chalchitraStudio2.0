@@ -1,10 +1,16 @@
 import { CheckCircle2, Loader2, Palette, RefreshCw, Wrench } from 'lucide-react';
 import { mediaUrl } from '../api.ts';
-import type { StepCostEstimate, VideoProject } from '../types.ts';
+import {
+  isSceneAudioValid,
+  isSceneRenderStale,
+  isSceneStoryboardStale,
+} from '../lib/pipelineSync.ts';
+import type { StepCostEstimate, VideoProject, VisualStylePreset } from '../types.ts';
 import { CostLabel } from './CostLabel.tsx';
 
 interface SceneGateStageProps {
   project: VideoProject;
+  activeStyle?: VisualStylePreset;
   scene1Estimate?: StepCostEstimate;
   busy: boolean;
   onApproveScene1: () => void;
@@ -16,6 +22,7 @@ interface SceneGateStageProps {
 
 export function SceneGateStage({
   project,
+  activeStyle,
   scene1Estimate,
   busy,
   onApproveScene1,
@@ -27,6 +34,9 @@ export function SceneGateStage({
   const scene1 = project.scenes[0];
   const previewSrc = mediaUrl(project.id, scene1?.previewMuxFile);
   const audioSrc = mediaUrl(project.id, scene1?.audioFile);
+  const scene1SbStale = scene1 ? isSceneStoryboardStale(project, scene1, activeStyle) : true;
+  const scene1RenderStale = scene1 ? isSceneRenderStale(project, scene1, activeStyle) : true;
+  const scene1AudioReused = scene1 ? isSceneAudioValid(project, scene1) : false;
 
   return (
     <div className="space-y-6 max-w-4xl">
@@ -36,6 +46,42 @@ export function SceneGateStage({
           Verify the visual style, pacing, and narrator voice on Scene 1 before spending credits on the remaining scenes.
         </p>
       </div>
+
+      {scene1 && scene1RenderStale && !scene1.error && previewSrc && (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs text-amber-900">
+            <strong>Settings changed since Scene 1 was rendered:</strong>{' '}
+            {scene1SbStale
+              ? 'Update Scene 1 in Step 04 Storyboard first, then re-render Scene 1 preview.'
+              : scene1AudioReused
+                ? 'Re-render Scene 1 to match your latest aspect ratio / style (existing audio will be reused for $0).'
+                : 'Re-render Scene 1 to generate the updated voiceover and video clip.'}
+          </div>
+          {scene1SbStale ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onBackToStoryboard}
+              className="rounded-lg bg-amber-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-amber-800 whitespace-nowrap"
+            >
+              Update Scene 1 in Storyboard
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onRetryScene1}
+              className="inline-flex items-center gap-2 rounded-lg bg-amber-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-amber-800 disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
+              <span>Re-render Scene 1 Preview</span>
+              {scene1Estimate && (
+                <CostLabel tier={scene1Estimate.tier} estimatedUsd={scene1Estimate.estimatedUsd} inverted />
+              )}
+            </button>
+          )}
+        </div>
+      )}
 
       {scene1?.error && (
         <div className="rounded-lg border border-rose-300 bg-rose-50 p-4 space-y-3">
@@ -119,12 +165,16 @@ export function SceneGateStage({
           <div className="pt-3 border-t border-slate-200 space-y-2.5">
             <button
               type="button"
-              disabled={busy || !previewSrc}
+              disabled={busy || !previewSrc || scene1RenderStale}
               onClick={onApproveScene1}
               className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50 transition-colors"
             >
               {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
-              <span>Approve Scene 1 & Unlock Full Video</span>
+              <span>
+                {scene1RenderStale && previewSrc
+                  ? 'Re-render Scene 1 Above First'
+                  : 'Approve Scene 1 & Unlock Full Video'}
+              </span>
             </button>
 
             <div className="grid grid-cols-2 gap-2">

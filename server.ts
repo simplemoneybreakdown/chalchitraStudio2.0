@@ -5,20 +5,34 @@ import fs from 'fs';
 import path from 'path';
 import type { SceneItem, VideoProject, VisualStylePreset } from './src/types.ts';
 import {
+  clearFailoverCooldowns,
+  fixLemoSceneHtml,
   formatGeminiError,
   generateCustomStylePreset,
   generateLemoSceneHtml,
   generateSceneVoiceover,
   generateStoryboardImage,
-  fixLemoSceneHtml,
+  getFailoverChainState,
   refineIdeaAndScript,
+  updateFailoverChainRows,
 } from './server/gemini.ts';
 import {
   appendCostLog,
+  ensureFreshPricing,
   estimateStageActions,
   estimateTextTokensCost,
   tierFromUsd,
 } from './server/pricing.ts';
+import {
+  finalVideoSignature,
+  isScene1GateValid,
+  isSceneAudioValid,
+  isSceneRenderStale,
+  sceneAudioSignature,
+  sceneRenderSignature,
+  sceneStoryboardSignature,
+  scriptSpecSignature,
+} from './src/lib/pipelineSync.ts';
 import {
   buildSrtFromScenes,
   detectCapabilities,
@@ -32,14 +46,12 @@ import {
   deleteProject,
   deleteStyle,
   ensureDataDirs,
-  getPricingConfig,
   getProject,
   getProjectDir,
   getProjectMediaPath,
   getVoiceSamplePath,
   listProjects,
   listStyles,
-  savePricingConfig,
   saveProject,
   saveStyle,
 } from './server/storage.ts';
@@ -85,7 +97,10 @@ app.post('/api/voice-preview', async (req, res) => {
     }
     res.json({ audioUrl: `/media-voice/${encodeURIComponent(fileName)}`, cached });
   } catch (err) {
-    const formatted = formatGeminiError(err);
+    const formatted = formatGeminiError(err, {
+      operation: 'Voice Preview',
+      model: 'gemini-3.8-flash-lite-tts',
+    });
     res.status(formatted.status).json({ message: formatted.message });
   }
 });
@@ -103,14 +118,27 @@ app.get('/media-voice/:fileName', (req, res) => {
   }
 });
 
-// Pricing config
-app.get('/api/pricing', (_req, res) => {
-  res.json(getPricingConfig());
+// Auto-synced Gemini pricing rates
+app.get('/api/pricing', async (_req, res) => {
+  res.json(await ensureFreshPricing());
 });
 
-app.put('/api/pricing', (req, res) => {
-  const updated = savePricingConfig({ ...getPricingConfig(), ...req.body });
-  res.json(updated);
+// Multi-key / multi-model failover chain
+app.get('/api/failover-chain', (_req, res) => {
+  res.json(getFailoverChainState());
+});
+
+app.put('/api/failover-chain', (req, res) => {
+  try {
+    const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+    res.json(updateFailoverChainRows(rows));
+  } catch (err) {
+    res.status(400).json({ message: err instanceof Error ? err.message : 'Failed to save failover chain' });
+  }
+});
+
+app.post('/api/failover-chain/clear-cooldowns', (_req, res) => {
+  res.json(clearFailoverCooldowns());
 });
 
 // Style library
@@ -156,7 +184,9 @@ app.post('/api/styles', async (req, res) => {
     const styles = saveStyle(created);
     res.json({ style: created, styles, costUsd: 0 });
   } catch (err) {
-    const formatted = formatGeminiError(err);
+    const formatted = formatGeminiError(err, {
+      operation: 'Custom Style Preset',
+    });
     res.status(formatted.status).json({ message: formatted.message });
   }
 });
@@ -241,8 +271,9 @@ app.delete('/api/projects/:id', (req, res) => {
   }
 });
 
-app.get('/api/projects/:id/estimates', (req, res) => {
+app.get('/api/projects/:id/estimates', async (req, res) => {
   try {
+    await ensureFreshPricing();
     const proj = getProject(req.params.id);
     if (!proj) {
       res.status(404).json({ message: 'Project not found.' });
@@ -301,13 +332,17 @@ app.post('/api/projects/:id/refine', async (req, res) => {
       refinedConcept: refined.refinedConcept || '',
       hookLine: refined.hookLine || '',
       scenes,
+      scriptSourceSignature: scriptSpecSignature({ rawIdea, targetDurationSec }),
       scene1Approved: false,
+      finalVideoFile: undefined,
+      srtFile: undefined,
+      finalVideoSignature: undefined,
       currentStage: 'script',
     };
 
     next = appendCostLog(next, {
       step: 'Idea Refine & Script',
-      model: 'gemini-4-hydrogen',
+      model: refined.modelUsed,
       tier: tierFromUsd(refined.actualUsd),
       estimatedUsd: est,
       actualUsd: refined.actualUsd,
@@ -317,7 +352,9 @@ app.post('/api/projects/:id/refine', async (req, res) => {
 
     res.json(saveProject(next));
   } catch (err) {
-    const formatted = formatGeminiError(err);
+    const formatted = formatGeminiError(err, {
+      operation: 'Script Generation',
+    });
     res.status(formatted.status).json({ message: formatted.message });
   }
 });
@@ -353,67 +390,106 @@ app.post('/api/projects/:id/storyboard', async (req, res) => {
       return;
     }
 
-    const updatedScenes = [...proj.scenes];
-
     for (const idx of indicesToRun) {
-      const scene = updatedScenes[idx];
-      if (proj.engine === 'lemo_opuscar') {
-        const result = await generateLemoSceneHtml({
-          scene,
-          styleGuide: lemoGuide,
-          aspectRatio: proj.aspectRatio,
-          concept: proj.refinedConcept || proj.rawIdea,
+      const scene = proj.scenes[idx];
+      try {
+        const nextScenes = [...proj.scenes];
+        if (proj.engine === 'lemo_opuscar') {
+          const result = await generateLemoSceneHtml({
+            scene,
+            styleGuide: lemoGuide,
+            aspectRatio: proj.aspectRatio,
+            concept: proj.refinedConcept || proj.rawIdea,
+          });
+          const updatedScene: SceneItem = {
+            ...scene,
+            lemoHtmlCode: result.html,
+            status: 'code_ready',
+            error: undefined,
+          };
+          updatedScene.storyboardSignature = sceneStoryboardSignature(proj, updatedScene, activeStyle);
+          nextScenes[idx] = updatedScene;
+          proj = appendCostLog(
+            {
+              ...proj,
+              scenes: nextScenes,
+              ...(idx === 0 ? { scene1Approved: false } : {}),
+              currentStage: proj.currentStage === 'style' ? 'storyboard' : proj.currentStage,
+            },
+            {
+              step: `Lemo Scene ${idx + 1} Code`,
+              model: result.modelUsed,
+              tier: tierFromUsd(result.actualUsd),
+              estimatedUsd: result.actualUsd,
+              actualUsd: result.actualUsd,
+              inputTokens: result.inputTokens,
+              outputTokens: result.outputTokens,
+            },
+          );
+        } else {
+          const img = await generateStoryboardImage({
+            scene,
+            stylePrefix,
+            cameraLanguage: activeStyle?.cameraLanguage || 'Steady framing',
+            aspectRatio: proj.aspectRatio,
+            imageTier: proj.imageTier,
+          });
+          const fileName = `scene-${idx + 1}-${Date.now()}.png`;
+          fs.writeFileSync(getProjectMediaPath(proj.id, fileName), img.buffer);
+          const updatedScene: SceneItem = {
+            ...scene,
+            storyboardImageFile: fileName,
+            status: 'frame_ready',
+            error: undefined,
+          };
+          updatedScene.storyboardSignature = sceneStoryboardSignature(proj, updatedScene, activeStyle);
+          nextScenes[idx] = updatedScene;
+          proj = appendCostLog(
+            {
+              ...proj,
+              scenes: nextScenes,
+              ...(idx === 0 ? { scene1Approved: false } : {}),
+              currentStage: proj.currentStage === 'style' ? 'storyboard' : proj.currentStage,
+            },
+            {
+              step: `Storyboard Frame ${idx + 1}`,
+              model: img.model,
+              tier: proj.imageTier === 'pro' ? '$$' : '$',
+              estimatedUsd: img.actualUsd,
+              actualUsd: img.actualUsd,
+            },
+          );
+        }
+        proj = saveProject(proj);
+      } catch (err) {
+        const fallbackModel =
+          proj.engine === 'lemo_opuscar'
+            ? undefined
+            : proj.imageTier === 'pro'
+              ? 'gemini-nano-banana-3'
+              : 'gemini-3.1-flash-lite-image';
+        const formatted = formatGeminiError(err, {
+          operation:
+            proj.engine === 'lemo_opuscar'
+              ? `Lemo Scene ${idx + 1} Code`
+              : `Storyboard Scene ${idx + 1}`,
+          model: fallbackModel,
         });
-        updatedScenes[idx] = {
+        const nextScenes = [...proj.scenes];
+        nextScenes[idx] = {
           ...scene,
-          lemoHtmlCode: result.html,
-          status: 'code_ready',
-          error: undefined,
+          status: 'error',
+          error: formatted.message,
         };
-        proj = appendCostLog(proj, {
-          step: `Lemo Scene ${idx + 1} Code`,
-          model: 'gemini-4-hydrogen',
-          tier: tierFromUsd(result.actualUsd),
-          estimatedUsd: result.actualUsd,
-          actualUsd: result.actualUsd,
-          inputTokens: result.inputTokens,
-          outputTokens: result.outputTokens,
-        });
-      } else {
-        const img = await generateStoryboardImage({
-          scene,
-          stylePrefix,
-          cameraLanguage: activeStyle?.cameraLanguage || 'Steady framing',
-          aspectRatio: proj.aspectRatio,
-          imageTier: proj.imageTier,
-        });
-        const fileName = `scene-${idx + 1}-${Date.now()}.png`;
-        fs.writeFileSync(getProjectMediaPath(proj.id, fileName), img.buffer);
-        updatedScenes[idx] = {
-          ...scene,
-          storyboardImageFile: fileName,
-          status: 'frame_ready',
-          error: undefined,
-        };
-        proj = appendCostLog(proj, {
-          step: `Storyboard Frame ${idx + 1}`,
-          model: img.model,
-          tier: proj.imageTier === 'pro' ? '$$' : '$',
-          estimatedUsd: img.actualUsd,
-          actualUsd: img.actualUsd,
-        });
+        const saved = saveProject({ ...proj, scenes: nextScenes });
+        res.status(formatted.status).json({ message: formatted.message, project: saved });
+        return;
       }
     }
 
-    proj = {
-      ...proj,
-      scenes: updatedScenes,
-      currentStage: proj.currentStage === 'style' ? 'storyboard' : proj.currentStage,
-    };
-
-    res.json(saveProject(proj));
+    res.json(proj);
   } catch (err) {
-    const formatted = formatGeminiError(err);
+    const formatted = formatGeminiError(err, { operation: 'Storyboard Generation' });
     res.status(formatted.status).json({ message: formatted.message });
   }
 });
@@ -442,18 +518,22 @@ app.post('/api/projects/:id/fix-lemo', async (req, res) => {
       errorMessage: scene.error || 'Unknown Canvas runtime error',
       aspectRatio: proj.aspectRatio,
     });
+    const styles = listStyles();
+    const activeStyle = styles.find((s) => s.id === proj!.styleId) ?? styles[0];
     const nextScenes = [...proj.scenes];
-    nextScenes[idx] = {
+    const updatedScene: SceneItem = {
       ...scene,
       lemoHtmlCode: fixed.html,
       status: 'code_ready',
       error: undefined,
     };
+    updatedScene.storyboardSignature = sceneStoryboardSignature(proj, updatedScene, activeStyle);
+    nextScenes[idx] = updatedScene;
     proj = appendCostLog(
-      { ...proj, scenes: nextScenes },
+      { ...proj, scenes: nextScenes, ...(idx === 0 ? { scene1Approved: false } : {}) },
       {
         step: `Auto-Fix Lemo Scene ${idx + 1}`,
-        model: 'gemini-4-hydrogen',
+        model: fixed.modelUsed,
         tier: '$',
         estimatedUsd: fixed.actualUsd,
         actualUsd: fixed.actualUsd,
@@ -463,7 +543,9 @@ app.post('/api/projects/:id/fix-lemo', async (req, res) => {
     );
     res.json(saveProject(proj));
   } catch (err) {
-    const formatted = formatGeminiError(err);
+    const formatted = formatGeminiError(err, {
+      operation: 'Auto-Fix Lemo Scene',
+    });
     res.status(formatted.status).json({ message: formatted.message });
   }
 });
@@ -474,30 +556,55 @@ async function renderSingleScene(proj: VideoProject, sceneIndex: number): Promis
 
   let updatedProj = proj;
   const projectDir = getProjectDir(proj.id);
+  const styles = listStyles();
+  const activeStyle = styles.find((s) => s.id === proj.styleId) ?? styles[0];
 
-  // 1. Voiceover TTS
-  const tts = await generateSceneVoiceover({
-    text: scene.narration,
-    voiceName: proj.voiceName,
-    voiceStyle: proj.voiceStyle,
-  });
-  const audioFile = `scene-${sceneIndex + 1}-vo-${Date.now()}.wav`;
-  const audioPath = getProjectMediaPath(proj.id, audioFile);
-  fs.writeFileSync(audioPath, tts.wavBuffer);
-  const audioDurationSec = await getAudioDurationSec(audioPath);
+  // 1. Voiceover TTS (reuse saved audio for $0 when voice & narration have not changed)
+  const desiredAudioSig = sceneAudioSignature(proj, scene);
+  let audioFile = scene.audioFile;
+  let audioPath = audioFile ? getProjectMediaPath(proj.id, audioFile) : '';
+  let audioDurationSec = scene.audioDurationSec;
+  const canReuseAudio =
+    Boolean(audioFile) &&
+    Boolean(audioPath) &&
+    fs.existsSync(audioPath) &&
+    isSceneAudioValid(proj, scene);
 
-  updatedProj = appendCostLog(updatedProj, {
-    step: `Voiceover Scene ${sceneIndex + 1}`,
-    model: 'gemini-3.8-flash-lite-tts',
-    tier: '$',
-    estimatedUsd: tts.actualUsd,
-    actualUsd: tts.actualUsd,
-  });
+  if (canReuseAudio && audioFile) {
+    if (!audioDurationSec) {
+      audioDurationSec = await getAudioDurationSec(audioPath);
+    }
+    updatedProj = appendCostLog(updatedProj, {
+      step: `Reuse Voiceover Scene ${sceneIndex + 1}`,
+      model: 'cached-local-wav',
+      tier: '$0',
+      estimatedUsd: 0,
+      actualUsd: 0,
+    });
+  } else {
+    const tts = await generateSceneVoiceover({
+      text: scene.narration,
+      voiceName: proj.voiceName,
+      voiceStyle: proj.voiceStyle,
+    });
+    audioFile = `scene-${sceneIndex + 1}-vo-${Date.now()}.wav`;
+    audioPath = getProjectMediaPath(proj.id, audioFile);
+    fs.writeFileSync(audioPath, tts.wavBuffer);
+    audioDurationSec = await getAudioDurationSec(audioPath);
+
+    updatedProj = appendCostLog(updatedProj, {
+      step: `Voiceover Scene ${sceneIndex + 1}`,
+      model: 'gemini-3.8-flash-lite-tts',
+      tier: '$',
+      estimatedUsd: tts.actualUsd,
+      actualUsd: tts.actualUsd,
+    });
+  }
 
   // 2. Render visual clip matched to audio duration
   const clipFile = `scene-${sceneIndex + 1}-clip-${Date.now()}.mp4`;
   const clipPath = getProjectMediaPath(proj.id, clipFile);
-  const targetDur = Math.max(3, Math.ceil(audioDurationSec + 0.4));
+  const targetDur = Math.max(3, Math.ceil((audioDurationSec ?? scene.durationSec) + 0.4));
 
   if (proj.engine === 'lemo_opuscar') {
     if (!scene.lemoHtmlCode) {
@@ -543,19 +650,24 @@ async function renderSingleScene(proj: VideoProject, sceneIndex: number): Promis
     videoPath: clipPath,
     audioPath,
     outMp4Path: previewPath,
-    durationSec: audioDurationSec,
+    durationSec: audioDurationSec ?? scene.durationSec,
   });
 
   const nextScenes = [...updatedProj.scenes];
-  nextScenes[sceneIndex] = {
+  const renderedScene: SceneItem = {
     ...scene,
+    storyboardSignature:
+      scene.storyboardSignature ?? sceneStoryboardSignature(updatedProj, scene, activeStyle),
     audioFile,
     audioDurationSec,
+    audioSignature: desiredAudioSig,
     videoClipFile: clipFile,
     previewMuxFile: previewFile,
     status: 'ready',
     error: undefined,
   };
+  renderedScene.renderSignature = sceneRenderSignature(updatedProj, renderedScene, activeStyle);
+  nextScenes[sceneIndex] = renderedScene;
 
   return saveProject({
     ...updatedProj,
@@ -583,15 +695,17 @@ app.post('/api/projects/:id/render-scene', async (req, res) => {
     }
     res.json(proj);
   } catch (err) {
-    const formatted = formatGeminiError(err);
+    const formatted = formatGeminiError(err, {
+      operation: `Render Scene ${sceneIndex + 1}`,
+    });
     const nextScenes = [...proj.scenes];
     nextScenes[sceneIndex] = {
       ...nextScenes[sceneIndex],
       status: 'error',
       error: formatted.message,
     };
-    saveProject({ ...proj, scenes: nextScenes });
-    res.status(formatted.status).json({ message: formatted.message });
+    const saved = saveProject({ ...proj, scenes: nextScenes });
+    res.status(formatted.status).json({ message: formatted.message, project: saved });
   }
 });
 
@@ -617,23 +731,35 @@ app.post('/api/projects/:id/render-remaining', async (req, res) => {
     res.status(404).json({ message: 'Project not found.' });
     return;
   }
-  if (!proj.scene1Approved) {
-    res.status(400).json({ message: 'Please approve Scene 1 first before rendering remaining scenes.' });
+  const styles = listStyles();
+  const activeStyle = styles.find((s) => s.id === proj!.styleId) ?? styles[0];
+  if (!isScene1GateValid(proj, activeStyle)) {
+    res.status(400).json({ message: 'Please render and approve Scene 1 with the latest settings first.' });
     return;
   }
 
-  try {
-    for (let i = 0; i < proj.scenes.length; i++) {
-      if (proj.scenes[i].status === 'ready' && proj.scenes[i].videoClipFile && proj.scenes[i].audioFile) {
-        continue;
-      }
-      proj = await renderSingleScene(proj, i);
+  for (let i = 0; i < proj.scenes.length; i++) {
+    if (!isSceneRenderStale(proj, proj.scenes[i], activeStyle)) {
+      continue;
     }
-    res.json(proj);
-  } catch (err) {
-    const formatted = formatGeminiError(err);
-    res.status(formatted.status).json({ message: formatted.message });
+    try {
+      proj = await renderSingleScene(proj, i);
+    } catch (err) {
+      const formatted = formatGeminiError(err, {
+        operation: `Render Scene ${i + 1}`,
+      });
+      const nextScenes = [...proj.scenes];
+      nextScenes[i] = {
+        ...nextScenes[i],
+        status: 'error',
+        error: formatted.message,
+      };
+      const saved = saveProject({ ...proj, scenes: nextScenes });
+      res.status(formatted.status).json({ message: formatted.message, project: saved });
+      return;
+    }
   }
+  res.json(proj);
 });
 
 // Final FFmpeg Stitch + Free SRT Subtitles
@@ -648,6 +774,8 @@ app.post('/api/projects/:id/stitch', async (req, res) => {
       typeof req.body?.subtitlesEnabled === 'boolean'
         ? req.body.subtitlesEnabled
         : proj.subtitlesEnabled;
+    const styles = listStyles();
+    const activeStyle = styles.find((s) => s.id === proj!.styleId) ?? styles[0];
 
     const projectDir = getProjectDir(proj.id);
     const srtFile = `captions-${Date.now()}.srt`;
@@ -666,14 +794,17 @@ app.post('/api/projects/:id/stitch', async (req, res) => {
       aspectRatio: proj.aspectRatio,
     });
 
+    const nextBase: VideoProject = {
+      ...proj,
+      subtitlesEnabled,
+      finalVideoFile,
+      srtFile,
+      currentStage: 'render',
+    };
+    nextBase.finalVideoSignature = finalVideoSignature(nextBase, activeStyle);
+
     proj = appendCostLog(
-      {
-        ...proj,
-        subtitlesEnabled,
-        finalVideoFile,
-        srtFile,
-        currentStage: 'render',
-      },
+      nextBase,
       {
         step: 'Final Stitch & Free Captions',
         model: 'local-ffmpeg',
@@ -722,7 +853,8 @@ async function startServer(): Promise<void> {
   }
 
   app.listen(port, '0.0.0.0', () => {
-    console.log(`FrameCraft Studio running on http://localhost:${port}`);
+    console.log(`Chalchitra Studio running on http://localhost:${port}`);
+    void ensureFreshPricing();
   });
 }
 

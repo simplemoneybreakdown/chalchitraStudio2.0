@@ -1,9 +1,15 @@
-import { ArrowLeft, Loader2, Plus, Trash2 } from 'lucide-react';
-import type { SceneItem, VideoProject } from '../types.ts';
+import { ArrowLeft, Loader2, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import {
+  isSceneAudioValid,
+  isSceneStoryboardStale,
+  isScriptOutdated,
+} from '../lib/pipelineSync.ts';
+import type { SceneItem, VideoProject, VisualStylePreset } from '../types.ts';
 import { CostLabel } from './CostLabel.tsx';
 
 interface ScriptStageProps {
   project: VideoProject;
+  activeStyle?: VisualStylePreset;
   busy: boolean;
   onChange: (patch: Partial<VideoProject>) => void;
   onRefineAgain: () => void;
@@ -13,6 +19,7 @@ interface ScriptStageProps {
 
 export function ScriptStage({
   project,
+  activeStyle,
   busy,
   onChange,
   onRefineAgain,
@@ -67,6 +74,7 @@ export function ScriptStage({
   }
 
   const totalSec = project.scenes.reduce((sum, s) => sum + s.durationSec, 0);
+  const scriptOutdated = isScriptOutdated(project);
 
   return (
     <div className="space-y-6 max-w-4xl">
@@ -74,7 +82,7 @@ export function ScriptStage({
         <div>
           <h2 className="text-xl font-semibold text-slate-900">02. AI-Generated Story & Scene Script</h2>
           <p className="mt-1 text-sm text-slate-600">
-            The AI pre-filled your title, hook, arc, and scenes below. Review or tweak anything if needed, then proceed to Visual Style.
+            The AI pre-filled your title, hook, arc, and scenes below. Editing any scene automatically flags only that scene&apos;s audio, code/frame, and clip to update while keeping your Visual Style.
           </p>
         </div>
         <div className="flex items-center gap-3">
@@ -85,14 +93,24 @@ export function ScriptStage({
             type="button"
             disabled={busy || !project.rawIdea.trim()}
             onClick={onRefineAgain}
-            className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+            className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium disabled:opacity-50 whitespace-nowrap ${
+              scriptOutdated
+                ? 'bg-amber-600 text-white hover:bg-amber-700'
+                : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
           >
-            {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-            <span>{busy ? 'Regenerating...' : 'Regenerate Script'}</span>
-            <CostLabel tier="$" estimatedUsd={0.001} />
+            {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : scriptOutdated ? <RefreshCw className="w-3.5 h-3.5" /> : null}
+            <span>{busy ? 'Regenerating...' : scriptOutdated ? 'Sync Script to New Duration / Idea' : 'Regenerate Script'}</span>
+            <CostLabel tier="$" estimatedUsd={0.001} inverted={scriptOutdated} />
           </button>
         </div>
       </div>
+
+      {scriptOutdated && (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+          <strong>Duration or Video Idea changed in Step 01:</strong> Click <strong>Sync Script to New Duration / Idea</strong> above to update the scenes, audio, and renders (Visual Style stays preserved).
+        </div>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 rounded-lg border border-slate-200 bg-white p-5">
         <div className="space-y-1.5">
@@ -127,7 +145,12 @@ export function ScriptStage({
       </div>
 
       <div className="space-y-3">
-        {project.scenes.map((scene, idx) => (
+        {project.scenes.map((scene, idx) => {
+          const hadArtifacts = Boolean(scene.lemoHtmlCode || scene.storyboardImageFile || scene.audioFile);
+          const needsRebuild =
+            hadArtifacts &&
+            (isSceneStoryboardStale(project, scene, activeStyle) || !isSceneAudioValid(project, scene));
+          return (
           <div key={scene.id} className="rounded-lg border border-slate-200 bg-white p-5 space-y-3">
             <div className="flex items-center justify-between gap-4">
               <div className="flex items-center gap-3 flex-1 min-w-0">
@@ -142,6 +165,9 @@ export function ScriptStage({
                 />
               </div>
               <div className="flex items-center gap-3 shrink-0">
+                {needsRebuild && (
+                  <span className="font-mono text-[11px] text-amber-700">Needs downstream update</span>
+                )}
                 <label className="flex items-center gap-1.5 text-xs text-slate-600">
                   <span>Sec</span>
                   <input
@@ -206,7 +232,8 @@ export function ScriptStage({
               </div>
             </div>
           </div>
-        ))}
+          );
+        })}
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-3 pt-2">

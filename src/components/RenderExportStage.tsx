@@ -1,10 +1,16 @@
 import { ArrowLeft, Download, Film, Loader2, RefreshCw } from 'lucide-react';
 import { formatUsd, mediaUrl } from '../api.ts';
-import type { StepCostEstimate, VideoProject } from '../types.ts';
+import {
+  isFinalVideoStale,
+  isSceneAudioValid,
+  isSceneRenderStale,
+} from '../lib/pipelineSync.ts';
+import type { StepCostEstimate, VideoProject, VisualStylePreset } from '../types.ts';
 import { CostLabel } from './CostLabel.tsx';
 
 interface RenderExportStageProps {
   project: VideoProject;
+  activeStyle?: VisualStylePreset;
   remainingEstimate?: StepCostEstimate;
   busy: boolean;
   onToggleSubtitles: (enabled: boolean) => void;
@@ -16,6 +22,7 @@ interface RenderExportStageProps {
 
 export function RenderExportStage({
   project,
+  activeStyle,
   remainingEstimate,
   busy,
   onToggleSubtitles,
@@ -24,10 +31,32 @@ export function RenderExportStage({
   onBackToGate,
   onStitchFinal,
 }: RenderExportStageProps) {
-  const readyCount = project.scenes.filter((s) => s.status === 'ready').length;
+  const readyCount = project.scenes.filter(
+    (s) => !isSceneRenderStale(project, s, activeStyle),
+  ).length;
+  const remainingCount = project.scenes.length - readyCount;
   const allReady = readyCount === project.scenes.length && project.scenes.length > 0;
+  const hasPartialProgress = readyCount > 1 || project.scenes.some((s) => s.status === 'error');
+  const finalStale = isFinalVideoStale(project, activeStyle);
   const finalSrc = mediaUrl(project.id, project.finalVideoFile);
   const srtSrc = mediaUrl(project.id, project.srtFile);
+
+  const formatSceneStatus = (status: string) => {
+    switch (status) {
+      case 'ready':
+        return 'Ready';
+      case 'error':
+        return 'Error';
+      case 'frame_ready':
+        return 'Frame Ready';
+      case 'code_ready':
+        return 'Code Ready';
+      case 'rendering':
+        return 'Rendering';
+      default:
+        return 'Pending';
+    }
+  };
 
   return (
     <div className="space-y-8 max-w-5xl">
@@ -58,7 +87,13 @@ export function RenderExportStage({
               className="inline-flex items-center gap-2.5 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap"
             >
               {busy && <Loader2 className="w-4 h-4 animate-spin" />}
-              <span>{busy ? 'Rendering Scenes...' : 'Render Remaining Scenes'}</span>
+              <span>
+                {busy
+                  ? 'Rendering Scenes...'
+                  : hasPartialProgress
+                    ? `Resume Remaining (${remainingCount} left)`
+                    : `Render Remaining Scenes (${remainingCount})`}
+              </span>
               {remainingEstimate && (
                 <CostLabel
                   tier={remainingEstimate.tier}
@@ -73,14 +108,33 @@ export function RenderExportStage({
             type="button"
             disabled={busy || !allReady}
             onClick={onStitchFinal}
-            className="inline-flex items-center gap-2.5 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+            className={`inline-flex items-center gap-2.5 rounded-lg px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50 whitespace-nowrap ${
+              finalStale && allReady
+                ? 'bg-amber-600 hover:bg-amber-700'
+                : 'bg-slate-900 hover:bg-slate-800'
+            }`}
           >
             {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Film className="w-4 h-4" />}
-            <span>{busy ? 'Stitching MP4...' : 'Stitch Final Video'}</span>
+            <span>
+              {busy
+                ? 'Stitching MP4...'
+                : finalStale
+                  ? 'Re-stitch Updated Final Video'
+                  : 'Stitch Final Video'}
+            </span>
             <CostLabel tier="$0" inverted />
           </button>
         </div>
       </div>
+
+      {finalStale && (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+          <strong>Final MP4 needs re-stitch:</strong>{' '}
+          {allReady
+            ? 'Scene clips or caption settings changed. Click Re-stitch Updated Final Video ($0) above.'
+            : `${remainingCount} scene(s) need rendering for your updated settings before stitching.`}
+        </div>
+      )}
 
       <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-white px-4 py-3">
         <div>
@@ -158,28 +212,64 @@ export function RenderExportStage({
           </span>
         </div>
         <div className="divide-y divide-slate-100">
-          {project.scenes.map((scene, idx) => (
-            <div key={scene.id} className="px-4 py-3 flex items-center justify-between gap-4">
-              <div className="min-w-0">
-                <div className="text-sm font-medium text-slate-900 truncate">
-                  {String(idx + 1).padStart(2, '0')}. {scene.title}
+          {project.scenes.map((scene, idx) => {
+            const isReady = !isSceneRenderStale(project, scene, activeStyle);
+            const isError = scene.status === 'error';
+            const audioValid = isSceneAudioValid(project, scene);
+            const hasOldRender = scene.status === 'ready' && Boolean(scene.videoClipFile);
+            return (
+              <div key={scene.id} className="px-4 py-3 flex items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <div className="text-sm font-medium text-slate-900 truncate">
+                    {String(idx + 1).padStart(2, '0')}. {scene.title}
+                  </div>
+                  <div className="text-xs font-mono tabular-nums flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={
+                        isReady
+                          ? 'text-emerald-700 font-medium'
+                          : isError
+                            ? 'text-rose-700 font-medium'
+                            : 'text-amber-700 font-medium'
+                      }
+                    >
+                      {isReady
+                        ? 'Ready'
+                        : isError
+                          ? 'Error'
+                          : hasOldRender
+                            ? 'Needs Re-render'
+                            : formatSceneStatus(scene.status)}
+                    </span>
+                    <span className="text-slate-300" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="text-slate-500">{scene.audioDurationSec ?? scene.durationSec}s</span>
+                    {!isReady && audioValid && (
+                      <>
+                        <span className="text-slate-300" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className="text-emerald-700">Saved audio reused ($0)</span>
+                      </>
+                    )}
+                  </div>
+                  {scene.error && (
+                    <div className="mt-1 text-xs text-rose-700 break-words">{scene.error}</div>
+                  )}
                 </div>
-                <div className="text-xs text-slate-500 font-mono tabular-nums">
-                  {scene.status} · {scene.audioDurationSec ?? scene.durationSec}s
-                  {scene.error ? ` · ${scene.error}` : ''}
-                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onRenderSingleScene(idx)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>{isReady ? 'Re-render' : isError ? 'Retry' : hasOldRender ? 'Update' : 'Render'}</span>
+                </button>
               </div>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => onRenderSingleScene(idx)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 shrink-0"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
-                <span>{scene.status === 'ready' ? 'Re-render' : 'Render'}</span>
-              </button>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 

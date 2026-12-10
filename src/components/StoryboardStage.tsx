@@ -1,27 +1,34 @@
 import { ArrowLeft, Code2, Loader2, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
 import { mediaUrl } from '../api.ts';
-import type { SceneItem, StepCostEstimate, VideoProject } from '../types.ts';
+import { isSceneStoryboardStale } from '../lib/pipelineSync.ts';
+import type { SceneItem, StepCostEstimate, VideoProject, VisualStylePreset } from '../types.ts';
 import { CostLabel } from './CostLabel.tsx';
 
 interface StoryboardStageProps {
   project: VideoProject;
+  activeStyle?: VisualStylePreset;
   storyboardEstimate?: StepCostEstimate;
+  remainingEstimate?: StepCostEstimate;
   scene1Estimate?: StepCostEstimate;
   busy: boolean;
   onUpdateScene: (idx: number, patch: Partial<SceneItem>) => void;
   onRegenerateScene: (sceneId: string) => void;
+  onResumeRemaining: () => void;
   onBackToStyle: () => void;
   onRenderScene1: () => void;
 }
 
 export function StoryboardStage({
   project,
+  activeStyle,
   storyboardEstimate,
+  remainingEstimate,
   scene1Estimate,
   busy,
   onUpdateScene,
   onRegenerateScene,
+  onResumeRemaining,
   onBackToStyle,
   onRenderScene1,
 }: StoryboardStageProps) {
@@ -32,9 +39,14 @@ export function StoryboardStage({
       ? storyboardEstimate.estimatedUsd / project.scenes.length
       : 0.02;
 
-  const scene1ReadyForTest = isLemo
-    ? Boolean(project.scenes[0]?.lemoHtmlCode)
-    : Boolean(project.scenes[0]?.storyboardImageFile);
+  const incompleteCount = project.scenes.filter((s) =>
+    isSceneStoryboardStale(project, s, activeStyle),
+  ).length;
+
+  const scene1 = project.scenes[0];
+  const scene1ReadyForTest = scene1
+    ? !isSceneStoryboardStale(project, scene1, activeStyle)
+    : false;
 
   return (
     <div className="space-y-6 max-w-5xl">
@@ -48,7 +60,7 @@ export function StoryboardStage({
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
             disabled={busy}
@@ -58,6 +70,21 @@ export function StoryboardStage({
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>Back to Style</span>
           </button>
+
+          {incompleteCount > 0 && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onResumeRemaining}
+              className="inline-flex items-center gap-2.5 rounded-lg border border-blue-600 bg-blue-50 px-4 py-2.5 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-50 transition-colors whitespace-nowrap"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Update / Resume ({incompleteCount} pending)</span>
+              {remainingEstimate && (
+                <CostLabel tier={remainingEstimate.tier} estimatedUsd={remainingEstimate.estimatedUsd} />
+              )}
+            </button>
+          )}
 
           <button
             type="button"
@@ -78,14 +105,18 @@ export function StoryboardStage({
         {project.scenes.map((scene, idx) => {
           const imgSrc = mediaUrl(project.id, scene.storyboardImageFile);
           const showCode = expandedCodeId === scene.id;
+          const sceneStale = isSceneStoryboardStale(project, scene, activeStyle);
+          const hasExistingAsset = isLemo ? Boolean(scene.lemoHtmlCode) : Boolean(imgSrc);
           return (
             <div
               key={scene.id}
-              className="rounded-lg border border-slate-200 bg-white overflow-hidden flex flex-col"
+              className={`rounded-lg border bg-white overflow-hidden flex flex-col ${
+                sceneStale && hasExistingAsset ? 'border-amber-300' : 'border-slate-200'
+              }`}
             >
               <div
-                className={`bg-slate-900 relative flex items-center justify-center ${
-                  project.aspectRatio === '9:16' ? 'aspect-[9/12] max-h-80' : 'aspect-video'
+                className={`bg-slate-900 relative flex items-center justify-center mx-auto w-full ${
+                  project.aspectRatio === '9:16' ? 'aspect-[9/16] max-h-80 max-w-[180px]' : 'aspect-video'
                 }`}
               >
                 {isLemo ? (
@@ -98,7 +129,7 @@ export function StoryboardStage({
                     />
                   ) : (
                     <div className="text-xs text-slate-400 px-4 text-center">
-                      No Lemo HTML generated for this scene yet. Go back to Style and click Generate.
+                      No Lemo HTML generated for this scene yet. Click Update / Resume above.
                     </div>
                   )
                 ) : imgSrc ? (
@@ -110,7 +141,7 @@ export function StoryboardStage({
                   />
                 ) : (
                   <div className="text-xs text-slate-400 px-4 text-center">
-                    No storyboard frame generated yet. Go back to Style and click Generate.
+                    No storyboard frame generated yet. Click Update / Resume above.
                   </div>
                 )}
               </div>
@@ -121,11 +152,30 @@ export function StoryboardStage({
                     <span className="text-sm font-semibold text-slate-900 truncate">
                       {String(idx + 1).padStart(2, '0')}. {scene.title}
                     </span>
-                    <span className="font-mono text-xs text-slate-500 tabular-nums shrink-0">
+                    <span
+                      className={`font-mono text-xs tabular-nums shrink-0 ${
+                        scene.status === 'error'
+                          ? 'text-rose-700 font-semibold'
+                          : sceneStale && hasExistingAsset
+                            ? 'text-amber-700 font-semibold'
+                            : 'text-slate-500'
+                      }`}
+                    >
+                      {scene.status === 'error'
+                        ? 'Error · '
+                        : sceneStale && hasExistingAsset
+                          ? 'Needs Update · '
+                          : ''}
                       {scene.durationSec}s
                     </span>
                   </div>
                   <p className="text-xs text-slate-600 line-clamp-2">{scene.narration}</p>
+
+                  {scene.status === 'error' && scene.error && (
+                    <div className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-2 text-xs text-rose-800 break-words">
+                      {scene.error}
+                    </div>
+                  )}
 
                   <div className="space-y-1">
                     <label className="text-xs font-medium text-slate-500">Visual Prompt</label>
@@ -159,7 +209,7 @@ export function StoryboardStage({
                     onClick={() => onRegenerateScene(scene.id)}
                     className="inline-flex items-center gap-2 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                   >
-                    <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
+                    <RefreshCw className="w-3.5 h-3.5" />
                     <span>Regenerate</span>
                     <CostLabel tier="$" estimatedUsd={perSceneUsd} />
                   </button>

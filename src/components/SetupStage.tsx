@@ -1,6 +1,7 @@
-import { Loader2, Volume2 } from 'lucide-react';
+import { Loader2, RefreshCw, Volume2 } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../api.ts';
+import { isScriptOutdated } from '../lib/pipelineSync.ts';
 import type { AspectRatio, ImageModelTier, VideoEngine, VideoProject } from '../types.ts';
 import { CostLabel } from './CostLabel.tsx';
 
@@ -70,6 +71,8 @@ export function SetupStage({ project, busy, onChange, onRefine }: SetupStageProp
     }
   };
 
+  const scriptOutdated = isScriptOutdated(project);
+
   return (
     <div className="space-y-8 max-w-4xl">
       <div>
@@ -78,6 +81,15 @@ export function SetupStage({ project, busy, onChange, onRefine }: SetupStageProp
           Describe any topic or niche. Click the button below and the AI will automatically write your title, opening hook, narrative arc, and scene breakdown. Fields marked <span className="text-rose-600 font-semibold">*</span> are required.
         </p>
       </div>
+
+      {scriptOutdated && (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 flex items-start gap-2.5">
+          <RefreshCw className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+          <div>
+            <strong>Duration or Video Idea changed:</strong> Rebuild the script below so story, audio, and scenes match your new length. Your chosen <strong>Visual Style</strong> stays preserved.
+          </div>
+        </div>
+      )}
 
       <div className="space-y-3">
         <div className="flex items-center justify-between gap-4">
@@ -303,7 +315,13 @@ export function SetupStage({ project, busy, onChange, onRefine }: SetupStageProp
 
       <div className="flex items-center justify-between gap-4 pt-4 border-t border-slate-200">
         <span className="text-xs text-slate-500">
-          {!project.rawIdea.trim() ? 'Enter a Video Idea * above to continue.' : 'Ready to generate AI script & scene plan.'}
+          {!project.rawIdea.trim()
+            ? 'Enter a Video Idea * above to continue.'
+            : scriptOutdated
+              ? 'Ready to rebuild script & scenes for updated duration/idea.'
+              : project.scenes.length > 0
+                ? 'Settings edits below automatically sync affected future steps.'
+                : 'Ready to generate AI script & scene plan.'}
         </span>
         <button
           type="button"
@@ -312,7 +330,15 @@ export function SetupStage({ project, busy, onChange, onRefine }: SetupStageProp
           className="inline-flex items-center gap-3 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50 transition-colors whitespace-nowrap"
         >
           {busy && <Loader2 className="w-4 h-4 animate-spin" />}
-          <span>{busy ? 'Generating Script...' : 'Refine Idea & Build Script'}</span>
+          <span>
+            {busy
+              ? 'Generating Script...'
+              : scriptOutdated
+                ? 'Rebuild Script for New Settings'
+                : project.scenes.length > 0
+                  ? 'Rebuild Script'
+                  : 'Refine Idea & Build Script'}
+          </span>
           <CostLabel tier="$" estimatedUsd={0.001} inverted />
         </button>
       </div>

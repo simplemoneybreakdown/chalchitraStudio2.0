@@ -1,10 +1,23 @@
 import type {
-  PricingConfig,
+  FailoverChainRow,
+  FailoverChainState,
   StepCostEstimate,
   SystemCapabilities,
   VideoProject,
   VisualStylePreset,
 } from './types.ts';
+
+export class ApiError extends Error {
+  status: number;
+  project?: VideoProject;
+
+  constructor(message: string, status: number, project?: VideoProject) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.project = project;
+  }
+}
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -12,23 +25,41 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
     ...options,
   });
   const text = await res.text();
-  const data = text ? JSON.parse(text) : {};
+  let data: Record<string, unknown> = {};
+  if (text) {
+    try {
+      data = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      data = { message: text };
+    }
+  }
   if (!res.ok) {
-    throw new Error(data.message || `Request failed (${res.status})`);
+    throw new ApiError(
+      typeof data.message === 'string' && data.message ? data.message : `Request failed (${res.status})`,
+      res.status,
+      data.project as VideoProject | undefined,
+    );
   }
   return data as T;
 }
 
 export const api = {
   health: () => request<SystemCapabilities>('/api/health'),
+  getFailoverChain: () => request<FailoverChainState>('/api/failover-chain'),
+  saveFailoverChain: (rows: FailoverChainRow[]) =>
+    request<FailoverChainState>('/api/failover-chain', {
+      method: 'PUT',
+      body: JSON.stringify({ rows }),
+    }),
+  clearFailoverCooldowns: () =>
+    request<FailoverChainState>('/api/failover-chain/clear-cooldowns', {
+      method: 'POST',
+    }),
   previewVoice: (voiceName: string, voiceStyle: string) =>
     request<{ audioUrl: string; cached: boolean }>('/api/voice-preview', {
       method: 'POST',
       body: JSON.stringify({ voiceName, voiceStyle }),
     }),
-  getPricing: () => request<PricingConfig>('/api/pricing'),
-  savePricing: (cfg: PricingConfig) =>
-    request<PricingConfig>('/api/pricing', { method: 'PUT', body: JSON.stringify(cfg) }),
 
   listStyles: () => request<VisualStylePreset[]>('/api/styles'),
   saveStyle: (payload: Partial<VisualStylePreset> & { generateFromPrompt?: string }) =>
@@ -40,6 +71,7 @@ export const api = {
     request<{ styles: VisualStylePreset[] }>(`/api/styles/${id}`, { method: 'DELETE' }),
 
   listProjects: () => request<VideoProject[]>('/api/projects'),
+  getProject: (id: string) => request<VideoProject>(`/api/projects/${id}`),
   createProject: (payload: Partial<VideoProject>) =>
     request<VideoProject>('/api/projects', { method: 'POST', body: JSON.stringify(payload) }),
   updateProject: (id: string, patch: Partial<VideoProject>) =>
